@@ -4,6 +4,7 @@ import type { AuthRequest, ClientInfo } from "@cloudflare/workers-oauth-provider
 
 const COOKIE_NAME = "mcp-approved-clients";
 const ONE_YEAR_IN_SECONDS = 31536000;
+const importedKeys = new Map<string, Promise<CryptoKey>>();
 
 // --- Helper Functions ---
 
@@ -48,14 +49,24 @@ export async function importKey(secret: string): Promise<CryptoKey> {
   if (!secret) {
     throw new Error("SESSION_SECRET is not defined. A secret key is required for signing cookies.");
   }
+  const cached = importedKeys.get(secret);
+  if (cached) return cached;
+
   const enc = new TextEncoder();
-  return crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { hash: "SHA-256", name: "HMAC" },
-    false, // not extractable
-    ["sign", "verify"], // key usages
-  );
+  const keyPromise = crypto.subtle
+    .importKey(
+      "raw",
+      enc.encode(secret),
+      { hash: "SHA-256", name: "HMAC" },
+      false, // not extractable
+      ["sign", "verify"], // key usages
+    )
+    .catch((error) => {
+      importedKeys.delete(secret);
+      throw error;
+    });
+  importedKeys.set(secret, keyPromise);
+  return keyPromise;
 }
 
 /**
