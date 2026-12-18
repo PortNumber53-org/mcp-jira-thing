@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -235,12 +236,94 @@ func TestSafeHTTPClient_BlocksRedirectToInternal(t *testing.T) {
 func TestSafeHTTPClient_DialContextBlocksLoopback(t *testing.T) {
 	_, port, _ := net.SplitHostPort("127.0.0.1:9999")
 	conn, err := safeHTTPClient.Transport.(*http.Transport).DialContext(
-		nil, "tcp", net.JoinHostPort("127.0.0.1", port))
+		context.Background(), "tcp", net.JoinHostPort("127.0.0.1", port))
 	if err == nil {
 		if conn != nil {
 			conn.Close()
 		}
 		t.Fatal("expected DialContext to reject loopback address")
+	}
+}
+
+func TestValidatePublicHost_RejectsBlockedRanges(t *testing.T) {
+	cases := []string{
+		"0.0.0.0",
+		"100.64.0.1",
+		"100.127.255.254",
+		"198.18.0.1",
+		"198.19.255.254",
+		"224.0.0.1",
+		"239.255.255.255",
+		"240.0.0.1",
+		"255.255.255.255",
+		"::ffff:127.0.0.1",
+		"::ffff:10.0.0.1",
+		"::ffff:100.64.0.1",
+		"::ffff:198.18.0.1",
+		"2001:db8::1",
+		"ff02::1",
+	}
+	for _, host := range cases {
+		if err := validatePublicHost(host); err == nil {
+			t.Errorf("expected validatePublicHost(%q) to reject blocked address", host)
+		}
+	}
+}
+
+func TestValidatePublicHost_RejectsMixedPublicAndPrivateResolution(t *testing.T) {
+	original := lookupIPAddr
+	defer func() { lookupIPAddr = original }()
+	lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP("93.184.216.34")},
+			{IP: net.ParseIP("10.0.0.1")},
+		}, nil
+	}
+	if err := validatePublicHost("mixed.test"); err == nil {
+		t.Fatal("expected mixed public/private DNS answer to be rejected")
+	}
+}
+
+// TestSafeHTTPClient_DialContextRejectsDNSRebinding simulates a hostname that
+// resolves to a public IP during pre-flight validation and to loopback at dial
+// time. DialContext must resolve and validate again and reject the connection.
+func TestSafeHTTPClient_DialContextRejectsDNSRebinding(t *testing.T) {
+	original := lookupIPAddr
+	defer func() { lookupIPAddr = original }()
+	calls := 0
+	lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		calls++
+		if calls == 1 {
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+
+	if err := validatePublicHost("rebind.test"); err != nil {
+		t.Fatalf("pre-flight validation should pass for public IP, got: %v", err)
+	}
+	conn, err := safeHTTPClient.Transport.(*http.Transport).DialContext(
+		context.Background(), "tcp", "rebind.test:80")
+	if err == nil {
+		if conn != nil {
+			conn.Close()
+		}
+		t.Fatal("expected DialContext to reject DNS-rebound loopback address")
+	}
+	if calls < 2 {
+		t.Fatalf("expected DialContext to resolve the hostname again, got %d resolver call(s)", calls)
+	}
+}
+
+func TestSafeHTTPClient_CheckRedirectRejectsCredentialsAndEmptyHost(t *testing.T) {
+	via := []*http.Request{httptest.NewRequest(http.MethodGet, "http://example.com", nil)}
+	credReq := httptest.NewRequest(http.MethodGet, "http://user:pass@example.com/path", nil)
+	if err := safeHTTPClient.CheckRedirect(credReq, via); err == nil {
+		t.Fatal("expected CheckRedirect to reject credentials in redirect URL")
+	}
+	emptyHostReq := httptest.NewRequest(http.MethodGet, "http:///path", nil)
+	if err := safeHTTPClient.CheckRedirect(emptyHostReq, via); err == nil {
+		t.Fatal("expected CheckRedirect to reject redirect URL with empty hostname")
 	}
 }
 
